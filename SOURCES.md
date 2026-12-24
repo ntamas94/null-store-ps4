@@ -72,7 +72,7 @@ descendant or pseudo selectors.
   cannot be parsed.
 - Redirects are followed up to six hops.
 - A game id is derived from its page URL, so it survives restarts and reordering.
-- Downloads need a `.torrent` file. Magnet links are not supported.
+- Downloads need a `.torrent` file or a `magnet:` link with a BitTorrent v1 hash (`xt=urn:btih:`, hex or base32). For a magnet, the store fetches the torrent details from peers (BEP 9) before the transfer starts, so the link needs a reachable tracker or DHT peers.
 
 ## Checking a source
 

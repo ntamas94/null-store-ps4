@@ -720,7 +720,8 @@ done:
     bfree(root);
     return total;
 }
-int torrent_identity(const unsigned char*data,size_t length,char out[41]){const uint8_t*p=data;B*root=bparse(&p,data+length,0);B*info=bget(root,"info");if(!root||p!=data+length||!info||info->t!='d'){bfree(root);return -1;}uint8_t hash[20];sha1(info->st,info->en-info->st,hash);for(int i=0;i<20;i++)sprintf(out+i*2,"%02x",hash[i]);out[40]=0;bfree(root);return 0;}
+static int magnet_identity(const unsigned char*,size_t,char[41]);
+int torrent_identity(const unsigned char*data,size_t length,char out[41]){if(!magnet_identity(data,length,out))return 0;const uint8_t*p=data;B*root=bparse(&p,data+length,0);B*info=bget(root,"info");if(!root||p!=data+length||!info||info->t!='d'){bfree(root);return -1;}uint8_t hash[20];sha1(info->st,info->en-info->st,hash);for(int i=0;i<20;i++)sprintf(out+i*2,"%02x",hash[i]);out[40]=0;bfree(root);return 0;}
 static int mkpath(const char *path) {
  char tmp[1100];if(!path||!*path||strlen(path)>=sizeof tmp){fail("Download directory path is empty or too long");return -1;}strcpy(tmp,path);
  for(char*p=tmp+1;;p++)if(*p=='/'||!*p){char c=*p;*p=0;struct stat st;
@@ -1440,6 +1441,7 @@ cleanup:
     return rc;
 }
 
+#include "torrent_magnet.h"
 static int download(torrent_t*t) {
     LOG("Torrent: %s, %llu bytes, %u pieces of %u bytes, %u files, %u trackers",t->name,(unsigned long long)t->total,t->npieces,t->plen,(unsigned)t->nfiles,(unsigned)t->ntrackers);
     if(recheck(t))return -1;
@@ -1480,7 +1482,13 @@ int torrent_run(const char*metainfo,const char*destination,const torrent_callbac
     for(int i=0;i<3;i++){rids[i]=sceNetResolverCreate("NULL_store Torrent",pool,0);if(rids[i]<0){LOG("sceNetResolverCreate failed: 0x%08x",(unsigned)rids[i]);for(int j=0;j<i;j++)sceNetResolverDestroy(rids[j]);for(int j=0;j<3;j++)rids[j]=-1;sceNetPoolDestroy(pool);free(d);fail("Cannot start torrent DNS resolver");goto early;}}
 #endif
     memcpy(peer_id,"-PT0101-",8);for(int i=8;i<20;i++)peer_id[i]='a'+session_random()%26;
-    torrent_t t;int r=load_torrent(&t,d,n);if(r)LOG("Cannot load torrent: %s",last_error[0]?last_error:"invalid metadata");if(!r){resume_init(&t,metainfo);r=download(&t);}free_torrent(&t);free(d);
+    torrent_t t;memset(&t,0,sizeof t);size_t dn=(size_t)n;int converted=0;int r=magnet_resolve(metainfo,&d,&dn,&converted);
+#ifndef PORTAL_HOST
+    /* The magnet lookup aborts the resolvers on its way out; the transfer needs fresh ones. */
+    if(converted)for(int i=0;i<3;i++){sceNetResolverDestroy(rids[i]);rids[i]=sceNetResolverCreate("NULL_store Torrent",pool,0);if(rids[i]<0){LOG("sceNetResolverCreate failed: 0x%08x",(unsigned)rids[i]);if(!r){fail("Cannot restart torrent DNS resolver");r=-1;}}}
+#endif
+    if(!r){r=load_torrent(&t,d,dn);if(r)LOG("Cannot load torrent: %s",last_error[0]?last_error:"invalid metadata");if(!r){resume_init(&t,metainfo);r=download(&t);}}
+    free_torrent(&t);free(d);
 #ifndef PORTAL_HOST
     for(int i=0;i<3;i++){if(rids[i]>=0)sceNetResolverDestroy(rids[i]);rids[i]=-1;}sceNetPoolDestroy(pool);
 #endif
