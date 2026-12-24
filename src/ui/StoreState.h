@@ -17,6 +17,7 @@
 #include <dirent.h>
 #endif
 #include "ui/GameText.h"
+#include "ui/I18n.h"
 #include "qr.h"
 
 // -----------------------------------------------------------------------------
@@ -73,6 +74,7 @@ enum SettingsRow {
     SETTING_ARTWORK,
     SETTING_REFRESH,
     SETTING_UPDATE,
+    SETTING_LANGUAGE,
     SETTING_COUNT
 };
 
@@ -137,6 +139,13 @@ struct StoreState {
     // Settings (OPTIONS on the catalogue) -------------------------------------------
     bool settings = false;
     int settingsSelected = 0;
+    // 0: the console's language; otherwise a Language value plus one.
+    int language = 0;
+    Language consoleLanguage = Language::English;
+    void applyLanguage()
+    {
+        setLanguage(language > 0 ? static_cast<Language>(language - 1) : consoleLanguage);
+    }
     bool sourceFilterPicker = false, sortPicker = false;
     std::string setupURL;
     QrSymbol setupCode;
@@ -347,6 +356,7 @@ struct StoreState {
     {
         const std::string text = readFile(data + "/settings.txt");
         const auto table = sourceSnapshot();
+        consoleLanguage = currentLanguage(); // set from the console before the settings are read
         size_t at = 0;
         while (at < text.size()) {
             size_t end = text.find('\n', at);
@@ -371,9 +381,11 @@ struct StoreState {
                 if (name == "sort") sort = std::max(0, std::min(3, value));
                 if (name == "official-art") officialArt = value != 0;
                 if (name == "debrid") debrid = std::max(0, std::min(kDebridCount - 1, value));
+                if (name == "language") language = std::max(0, std::min(static_cast<int>(Language::Count), value));
             }
             at = end + 1;
         }
+        applyLanguage();
         // "<service>=<key>" lines.
         const std::string keys = readFile(data + "/debrid-keys.txt");
         for (size_t from = 0; from < keys.size();) {
@@ -426,7 +438,7 @@ struct StoreState {
         const auto* source = table->at(sourceFilter);
         const std::string text = "source-id=" + (source ? source->id : std::string()) + "\nsort=" + std::to_string(sort) +
                                  "\nofficial-art=" + (officialArt ? "1" : "0") + "\ndebrid=" + std::to_string(debrid) +
-                                 "\n";
+                                 "\nlanguage=" + std::to_string(language) + "\n";
         if (!writeFile(data + "/settings.txt", text)) {
             notice = "Could not save settings. Check storage permissions.";
         }
@@ -905,6 +917,11 @@ struct StoreState {
                     break;
                 case SETTING_UPDATE:
                     updateRequest = true;
+                    break;
+                case SETTING_LANGUAGE:
+                    language = (language + 1) % (static_cast<int>(Language::Count) + 1);
+                    applyLanguage();
+                    saveSettings();
                     break;
                 default:
                     break;
