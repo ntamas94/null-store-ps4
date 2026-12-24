@@ -42,4 +42,7 @@ public:
     void scan(int);void scan(int,const std::string&);void submit(const std::string&);bool snapshot(uint64_t&,std::vector<InstallPackage>&,bool&,std::string&);
 };
 InstallBackend ps4InstallBackend();
+// Removes the installed store application (not its data under /data), so that a newer
+// package with the same content ID can be registered. The running store may be closed by it.
+bool ps4UninstallStore(std::string& error);
 bool ps4WorkerInstallVerified();
