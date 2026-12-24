@@ -3,6 +3,7 @@
 #include "core/Log.h"
 #include "ui/I18n.h"
 #include "ui/Theme.h"
+#include "update_model.h"
 
 namespace ns {
 
@@ -891,7 +892,7 @@ void StoreView::settingRow(const Rect& rect, const std::string& label, const std
 
 void StoreView::drawSettings(const StoreState& s)
 {
-    const Rect frame = dialog(1160, 788, tr("Settings"));
+    const Rect frame = dialog(1160, 862, tr("Settings"));
     const float x = frame.x + 56.0f;
     const float width = frame.w - 112.0f;
     const std::string& key = s.debridKey();
@@ -907,15 +908,17 @@ void StoreView::drawSettings(const StoreState& s)
         { tr("Debrid API key"), keyText },
         { tr("Official artwork"), s.officialArt ? tr("On  \xC2\xB7  official icons") : tr("Off  \xC2\xB7  source covers") },
         { tr("Refresh catalogue"), trMessage(s.status) },
+        { tr("Check for updates"), s.updateStatus.empty() ? tr("Not checked") : s.updateStatus },
     };
     for (int i = 0; i < SETTING_COUNT; ++i) {
         settingRow(box(x, frame.y + 120.0f + static_cast<float>(i) * 74.0f, width, 62.0f), rows[i][0], rows[i][1],
                    i == s.settingsSelected);
     }
-    r_.textRight("NULL_store v01.01", frame.right() - 56.0f, ui::baseline(r_, frame.bottom() - 59.0f, kFontSmall),
+    r_.textRight("NULL_store v01.01  \xC2\xB7  build " + std::to_string(NULLSTORE_BUILD), frame.right() - 56.0f, ui::baseline(r_, frame.bottom() - 59.0f, kFontSmall),
                  kFontSmall, kDim);
     dialogHints(frame, { { { Key::Cross }, s.settingsSelected == SETTING_ARTWORK      ? tr("Turn on / off")
                                            : s.settingsSelected == SETTING_REFRESH    ? tr("Refresh now")
+                                           : s.settingsSelected == SETTING_UPDATE     ? (s.updateAvailable ? tr("Install update") : tr("Check now"))
                                            : s.settingsSelected == SETTING_DEBRID_KEY ? tr("Enter key")
                                                                                       : tr("Change") },
                          { { Key::Circle }, tr("Close") } });

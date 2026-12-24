@@ -27,6 +27,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the build number is the commit count
 
       - name: Install LLVM, make and Python
         run: |
@@ -82,6 +84,7 @@ jobs:
           mkdir -p dist
           cp build/NULL_store-test.pkg "dist/NULL_store-PS4-${version}.pkg"
           (cd dist && sha256sum *.pkg | tee SHA256SUMS.txt)
+          echo "build-$(git rev-list --count HEAD)" | tee dist/RELEASE_TAG.txt
 
       - uses: actions/upload-artifact@v4
         with:

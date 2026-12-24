@@ -185,6 +185,8 @@ bool Application::init()
 
     installer_ = std::make_unique<PackageInstaller>(data_, ps4InstallBackend());
     refresh_ = std::make_unique<CatalogRefresh>(data_);
+    update_ = std::make_unique<UpdateCheck>(data_, ps4InstallBackend());
+    update_->start(false, true);
     displayedSources_ = sourceSnapshot();
     NS_LOG_INFO("Startup ready to draw the cached catalogue");
     return true;
@@ -411,6 +413,11 @@ void Application::handleRequests()
         ui.notice = "Refreshing the catalogue.";
     }
 
+    if (ui.updateRequest) {
+        ui.updateRequest = false;
+        update_->start(ui.updateAvailable); // a second press installs what the first one found
+    }
+
     if (ui.artworkChanged) {
         ui.artworkChanged = false;
         covers_->setOfficialArt(ui.officialArt);
@@ -576,6 +583,8 @@ void Application::syncWorkers()
     covers_->pollNames(ui.officialNames);
 
     refresh_->pollStatus(ui.status, ui.refreshing);
+    update_->poll(ui.updateStatus, ui.updateAvailable);
+    update_->takeNotice(ui.notice);
     const Game* selected = ui.current();
     const int selectedId = selected ? selected->id : -1;
     const Game* variant = ui.detail ? ui.variant() : nullptr;
