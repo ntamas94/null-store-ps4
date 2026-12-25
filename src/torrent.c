@@ -50,11 +50,11 @@ typedef struct {
     size_t ctx_dns_next, ctx_ncands, ctx_ntrk;
     unsigned ctx_src_count[4];
     int ctx_need_peers;
-    uint16_t ctx_listen_port;
+    uint16_t ctx_listen_port;int ctx_portmap_stop;
     uint64_t ctx_st_left, ctx_st_down, ctx_st_up;
     uint32_t ctx_tracker_key;
     char ctx_dht_status[120];
-    int ctx_rids[3], ctx_conn_cap, ctx_nact, ctx_act_cap;
+    int ctx_rids[3], ctx_conn_cap, ctx_nact, ctx_act_cap;void*ctx_piece_hasher;
     uint32_t ctx_g_nhave, ctx_g_maxmsg;
     uint64_t ctx_g_have_bytes, ctx_g_up_bytes;
     int ctx_g_halt, ctx_g_stopped, ctx_g_private;
@@ -93,6 +93,7 @@ static unsigned session_random(void){unsigned x=__atomic_add_fetch(&session_curr
 #define src_count (session_current()->ctx_src_count)
 #define need_peers (session_current()->ctx_need_peers)
 #define listen_port (session_current()->ctx_listen_port)
+#define portmap_stop (session_current()->ctx_portmap_stop)
 #define st_left (session_current()->ctx_st_left)
 #define st_down (session_current()->ctx_st_down)
 #define st_up (session_current()->ctx_st_up)
@@ -107,6 +108,7 @@ static unsigned session_random(void){unsigned x=__atomic_add_fetch(&session_curr
 #define act (*(active_t**)&session_current()->ctx_act)
 #define nact (session_current()->ctx_nact)
 #define act_cap (session_current()->ctx_act_cap)
+#define piece_hasher (session_current()->ctx_piece_hasher)
 #define act_flag (*(uint8_t**)&session_current()->ctx_act_flag)
 #define avail (*(uint16_t**)&session_current()->ctx_avail)
 #define g_nhave (session_current()->ctx_g_nhave)
@@ -830,7 +832,9 @@ static void put32(uint8_t *p, uint32_t v) { p[0] = v >> 24; p[1] = v >> 16; p[2]
 #define MIN_ELIGIBLE_PEERS 10
 enum{SRC_TRACKER=0,SRC_DHT=1,SRC_PEX=2,SRC_CACHE=3,SRC_COUNT=4};
 enum{C_IDLE=0,C_ACTIVE=1,C_BANNED=2};
-typedef struct{uint32_t ip,seen;uint16_t port;uint8_t src,state,fails,hashfail,worked;int64_t retry_at;} cand_t;
+typedef struct{uint32_t ip,seen;uint16_t port;uint8_t src,state,fails,hashfail,worked;int64_t retry_at;
+    uint8_t mse; /* 0 untried, 1 try encryption next, 2 encryption failed, 3 encryption works */
+} cand_t;
 static int valid_peer(uint32_t ip,uint16_t port){
     const uint8_t*b=(const uint8_t*)&ip;if(!port||!ip||b[0]==0||b[0]>=224)return 0;
 #ifndef PORTAL_HOST
@@ -1045,10 +1049,15 @@ static int bit(const uint8_t *bf, uint32_t i) { return bf[i >> 3] & (0x80 >> (i 
 #define MAX_UPQ 32
 enum{PS_FREE=0,PS_CONNECTING,PS_HANDSHAKE,PS_ACTIVE};
 enum{K_FAIL=0,K_IDLE,K_CHOKED,K_BAN,K_QUIT};
+typedef struct{uint8_t s[256];uint8_t i,j;} rc4_t;
 typedef struct{uint32_t piece,off,len;int64_t sent;} preq_t;
 typedef struct{
     int fd,state,incoming,cand,ext,ut_pex,reqq,snubbed,dead,kind;char why[96];
     connect_job*connector;
+    /* Message stream encryption: negotiation state, and the ciphers once RC4 was chosen. */
+    struct mse*mse;int use_mse,encrypted_session,mse_hint,rx_on,tx_on;
+    int64_t rx_left; /* bytes still to decrypt when only the initial payload is encrypted; -1 means all */
+    rc4_t rx,tx;
     uint32_t ip;uint16_t port;char addr[24];uint8_t pid[20];
     uint8_t*rbuf;size_t rlen,rcap;uint8_t*wbuf;size_t wlen,wcap;
     uint8_t*bf;uint32_t wanted,npeer;
@@ -1057,14 +1066,23 @@ typedef struct{
     uint64_t got,sent,rate_mark;double rate;
     preq_t rq[MAX_REQ];int nrq;preq_t up[MAX_UPQ];int nup;
 } conn_t;
-typedef struct{uint32_t idx,len,nblocks,ngot;uint8_t*buf,*got,*rq,*saved;int*from;} active_t;
+typedef struct{uint32_t idx,len,nblocks,ngot;uint8_t*buf,*got,*rq,*saved;int*from;
+    uint8_t verifying; /* handed to the hasher thread; its buffer is read-only until the result is collected */
+} active_t;
+static int act_room(void);
 #define PLOG(...) do{if(peer_log_budget>0){peer_log_budget--;LOG(__VA_ARGS__);}}while(0)
 
 static void conn_kill(conn_t*c,int kind,const char*fmt,...){if(c->dead)return;c->dead=1;c->kind=kind;va_list ap;va_start(ap,fmt);vsnprintf(c->why,sizeof c->why,fmt,ap);va_end(ap);}
-static void wq(conn_t*c,const void*d,size_t n){
+static void wq_raw(conn_t*c,const void*d,size_t n){
     if(c->dead)return;
     if(c->wlen+n>c->wcap){size_t nc=c->wcap?c->wcap:4096;while(nc<c->wlen+n)nc*=2;if(nc>(size_t)2*1024*1024){conn_kill(c,K_FAIL,"send buffer overflow");return;}uint8_t*nb=realloc(c->wbuf,nc);if(!nb){conn_kill(c,K_FAIL,"out of memory");return;}c->wbuf=nb;c->wcap=nc;}
     memcpy(c->wbuf+c->wlen,d,n);c->wlen+=n;
+}
+static void rc4_crypt(rc4_t*r,uint8_t*buf,size_t n);
+static void wq(conn_t*c,const void*d,size_t n){
+    if(!c->tx_on){wq_raw(c,d,n);return;}
+    size_t before=c->wlen;wq_raw(c,d,n);
+    if(!c->dead&&c->wlen==before+n)rc4_crypt(&c->tx,c->wbuf+before,n);
 }
 static void msg(conn_t*c,uint8_t id,const void*payload,uint32_t n){uint8_t h[5];put32(h,n+1);h[4]=id;wq(c,h,5);if(n)wq(c,payload,n);}
 static void msg3(conn_t*c,uint8_t id,int cnt,uint32_t a,uint32_t b,uint32_t d){uint8_t p[12];put32(p,a);put32(p+4,b);put32(p+8,d);msg(c,id,p,cnt*4);}
@@ -1080,18 +1098,20 @@ static void req_drop(conn_t*c,int i,int cancel){
     if(cancel)msg3(c,8,3,r.piece,r.off,r.len);c->rq[i]=c->rq[--c->nrq];
 }
 static int act_new(torrent_t*t,uint32_t idx){
-    if(nact>=act_cap)return -1;active_t*p=&act[nact];memset(p,0,sizeof *p);p->idx=idx;p->len=piece_len(t,idx);p->nblocks=(p->len+BLOCK-1)/BLOCK;
+    if(!act_room())return -1;active_t*p=&act[nact];memset(p,0,sizeof *p);p->idx=idx;p->len=piece_len(t,idx);p->nblocks=(p->len+BLOCK-1)/BLOCK;
     p->buf=malloc(p->len);p->got=calloc(p->nblocks,1);p->rq=calloc(p->nblocks,1);p->saved=calloc(p->nblocks,1);p->from=malloc(p->nblocks*sizeof(int));
     if(!p->buf||!p->got||!p->rq||!p->saved||!p->from){free(p->buf);free(p->got);free(p->rq);free(p->saved);free(p->from);LOG("Out of memory for piece buffer (%u bytes)",p->len);return -1;}
     for(uint32_t b=0;b<p->nblocks;b++)p->from[b]=-1;act_flag[idx]=1;return nact++;
 }
+/* A piece that is being checked no longer downloads, so one more piece may start in its place. */
+static int act_room(void){int busy=0;for(int a=0;a<nact;a++)busy+=act[a].verifying;return nact<act_cap+(busy?1:0);}
 static void act_free(int a){active_t*p=&act[a];act_flag[p->idx]=0;free(p->buf);free(p->got);free(p->rq);free(p->saved);free(p->from);memmove(&act[a],&act[a+1],(size_t)(nact-a-1)*sizeof *act);nact--;}
 static int checkpoint_save(torrent_t*t,int force);
 static int conn_has_req(conn_t*c,uint32_t idx,uint32_t off){for(int i=0;i<c->nrq;i++)if(c->rq[i].piece==idx&&c->rq[i].off==off)return 1;return 0;}
 static int pick(torrent_t*t,conn_t*c,int64_t now,uint32_t*idx,uint32_t*off,uint32_t*len){
     for(int a=0;a<nact;a++){active_t*p=&act[a];if(!bit(c->bf,p->idx))continue;
         for(uint32_t b=0;b<p->nblocks;b++)if(!p->got[b]&&!p->rq[b]){*idx=p->idx;*off=b*BLOCK;*len=blen(p,b);p->rq[b]++;return 1;}}
-    if(nact<act_cap){int64_t best=-1;
+    if(act_room()){int64_t best=-1;
         for(uint32_t i=0;i<t->npieces;i++)if(!t->have[i]&&!act_flag[i]&&bit(c->bf,i)&&(best<0||avail[i]<avail[best]))best=i;
         if(best>=0){int a=act_new(t,(uint32_t)best);if(a>=0){active_t*p=&act[a];*idx=p->idx;*off=0;*len=blen(p,0);p->rq[0]++;return 1;}}}
     if((uint32_t)nact==t->npieces-g_nhave)
@@ -1118,26 +1138,49 @@ static void fill_requests(torrent_t*t,conn_t*c,int64_t now){
 }
 static void report_now(const char*phase,unsigned peers){if(callbacks&&callbacks->progress)callbacks->progress(callbacks->user,phase,g_have_bytes,g_t->total,peers);if(callbacks&&callbacks->traffic)callbacks->traffic(callbacks->user,stats.payload_bytes);}
 static unsigned active_peers(void){unsigned n=0;for(int k=0;k<MAX_CONN;k++)if(conns[k].state==PS_ACTIVE&&!conns[k].dead)n++;return n;}
-static void piece_done(torrent_t*t,int a,int64_t now){
-    active_t*p=&act[a];uint8_t h[20];sha1(p->buf,p->len,h);uint32_t idx=p->idx;
-    if(memcmp(h,t->hashes+(size_t)idx*20,20)){
+enum{PIECE_OK=0,PIECE_BAD_HASH,PIECE_WRITE_FAILED};
+/* Checks a finished piece and writes it to the files. Touches no swarm state, so the hasher thread may run it. */
+static int piece_store(torrent_t*t,uint32_t idx,const uint8_t*buf,uint32_t len,int*err){
+    uint8_t h[20];sha1(buf,len,h);
+    if(memcmp(h,t->hashes+(size_t)idx*20,20))return PIECE_BAD_HASH;
+    if(io_range(t,(uint64_t)idx*t->plen,(uint8_t*)buf,len,1)){*err=errno;return PIECE_WRITE_FAILED;}
+    return PIECE_OK;
+}
+/* The piece did not match its hash: blame its senders (banning repeat offenders) and fetch it again. */
+static void piece_rejected(torrent_t*t,int a){
+    (void)t;active_t*p=&act[a];uint32_t idx=p->idx;
+    {
         stats.hashfail++;LOG("Piece %u failed hash check; downloading it again",idx);
         for(uint32_t b=0;b<p->nblocks;b++){int ci=p->from[b];if(ci<0)continue;int dup=0;for(uint32_t k=0;k<b&&!dup;k++)dup=p->from[k]==ci;if(dup)continue;
             int ban=0;pthread_mutex_lock(&st_lock);if((size_t)ci<ncands){cands[ci].hashfail++;ban=cands[ci].hashfail>=6;}pthread_mutex_unlock(&st_lock);
             if(ban)for(int k=0;k<MAX_CONN;k++)if(conns[k].state&&conns[k].cand==ci)conn_kill(&conns[k],K_BAN,"sent corrupt data repeatedly");}
         memset(p->got,0,p->nblocks);memset(p->saved,0,p->nblocks);memset(p->rq,0,p->nblocks);for(uint32_t b=0;b<p->nblocks;b++)p->from[b]=-1;p->ngot=0;
         for(int k=0;k<MAX_CONN;k++){conn_t*c=&conns[k];for(int i=c->nrq-1;i>=0;i--)if(c->rq[i].piece==idx)c->rq[i]=c->rq[--c->nrq];c->pick_retry=0;}
-        return;
     }
-    if(io_range(t,(uint64_t)idx*t->plen,p->buf,p->len,1)){LOG("Disk write failed for piece %u: " EFMT,idx,EARG(errno));g_halt=1;return;}
-    uint32_t plen=p->len;act_free(a);t->have[idx]=1;g_nhave++;g_have_bytes+=plen;
+}
+/* The piece is verified and on disk: announce it to the peers, release its buffer and checkpoint. */
+static void piece_accepted(torrent_t*t,int a,int64_t now){
+    uint32_t idx=act[a].idx,plen=act[a].len;act_free(a);t->have[idx]=1;g_nhave++;g_have_bytes+=plen;
     for(int k=0;k<MAX_CONN;k++){conn_t*c=&conns[k];c->pick_retry=0;if(c->state!=PS_ACTIVE||c->dead)continue;msg3(c,4,1,idx,0,0);
         if(bit(c->bf,idx)&&c->wanted){c->wanted--;if(!c->wanted&&c->am_interested){c->am_interested=0;msg(c,3,NULL,0);}}}
     if(g_nhave==1||t->npieces<=100||g_nhave%(t->npieces/100)==0||g_nhave==t->npieces)LOG("Piece %u ok (%u/%u pieces, %llu/%llu bytes)",idx,g_nhave,t->npieces,(unsigned long long)g_have_bytes,(unsigned long long)t->total);
     if(t->resume&&(!t->resume->first_piece_saved||now>=t->resume->save_at)){checkpoint_save(t,1);t->resume->first_piece_saved=1;}
     report_now("Downloading",active_peers());
     if(stopped()){g_stopped=1;g_halt=1;}
-    (void)now;
+}
+/* Applies the outcome of piece_store() to the active piece in slot a. Network thread only. */
+static void piece_result(torrent_t*t,int a,int status,int err,int64_t now){
+    if(status==PIECE_OK)piece_accepted(t,a,now);
+    else if(status==PIECE_BAD_HASH)piece_rejected(t,a);
+    else{LOG("Disk write failed for piece %u: " EFMT,act[a].idx,EARG(err));g_halt=1;}
+}
+#include "torrent_hasher.h"
+/* Called when the last block of a piece has arrived. With a hasher thread the result comes back
+   through hasher_collect(); otherwise the piece is checked and written right here. */
+static void piece_done(torrent_t*t,int a,int64_t now){
+    if(hasher_submit(t,a))return;
+    int err=0;int status=piece_store(t,act[a].idx,act[a].buf,act[a].len,&err);
+    piece_result(t,a,status,err,now);
 }
 static void bf_merge(torrent_t*t,conn_t*c,const uint8_t*src){
     for(uint32_t i=0;i<t->npieces;i++)if(bit(src,i)&&!bit(c->bf,i)){c->bf[i>>3]|=0x80>>(i&7);avail[i]++;c->npeer++;if(!t->have[i])c->wanted++;}
@@ -1180,14 +1223,22 @@ static void handle_msg(torrent_t*t,conn_t*c,const uint8_t*m,uint32_t n,int64_t n
     }
     if(!c->dead&&c->wanted&&!c->am_interested){c->am_interested=1;msg(c,2,NULL,0);if(c->peer_choking)c->since_choked=now;}
 }
-static void send_handshake(conn_t*c){uint8_t hs[68]={19};memcpy(hs+1,"BitTorrent protocol",19);hs[25]=0x10;memcpy(hs+28,g_t->ihash,20);memcpy(hs+48,peer_id,20);wq(c,hs,68);}
+static void build_handshake(uint8_t hs[68]){memset(hs,0,68);hs[0]=19;memcpy(hs+1,"BitTorrent protocol",19);hs[25]=0x10;memcpy(hs+28,g_t->ihash,20);memcpy(hs+48,peer_id,20);}
+static void send_handshake(conn_t*c){uint8_t hs[68];build_handshake(hs);wq(c,hs,68);}
+#include "torrent_mse.h"
+/* Opens an outgoing conversation: plaintext, or message stream encryption for peers that need it. */
+static void conn_begin_handshake(conn_t*c){
+    if(c->use_mse&&!mse_begin(c)){c->encrypted_session=1;return;}
+    send_handshake(c);
+}
 static void conn_handshake(torrent_t*t,conn_t*c,int64_t now){
     const uint8_t*h=c->rbuf;
     if(h[0]!=19||memcmp(h+1,"BitTorrent protocol",19)){stats.hs_fail++;conn_kill(c,K_FAIL,"not a plain BitTorrent handshake (encrypted peer?)");return;}
     if(memcmp(h+28,t->ihash,20)){stats.hs_fail++;conn_kill(c,K_FAIL,"peer is serving a different torrent");return;}
     if(!memcmp(h+48,peer_id,20)){stats.self++;conn_kill(c,K_BAN,"connected to ourselves");return;}
     for(int k=0;k<MAX_CONN;k++){conn_t*o=&conns[k];if(o!=c&&o->state==PS_ACTIVE&&!o->dead&&!memcmp(o->pid,h+48,20)){conn_kill(c,K_IDLE,"duplicate connection");return;}}
-    memcpy(c->pid,h+48,20);c->ext=(h[25]&0x10)!=0;
+    memcpy(c->pid,h+48,20);
+    if(c->use_mse&&c->cand>=0){pthread_mutex_lock(&st_lock);if((size_t)c->cand<ncands)cands[c->cand].mse=3;pthread_mutex_unlock(&st_lock);} /* this peer works with encryption; keep using it */c->ext=(h[25]&0x10)!=0;
     c->bf=calloc((t->npieces+7)/8,1);if(!c->bf){conn_kill(c,K_FAIL,"out of memory");return;}
     c->state=PS_ACTIVE;c->peer_choking=1;c->am_choking=1;c->reqq=64;c->since_choked=now;c->last_interest=now;c->last_recv=now;stats.handshakes++;
     if(c->incoming)send_handshake(c);
@@ -1199,7 +1250,13 @@ static void conn_handshake(torrent_t*t,conn_t*c,int64_t now){
 }
 static void conn_process(torrent_t*t,conn_t*c,int64_t now){
     size_t o=0;
-    if(c->state==PS_HANDSHAKE){if(c->rlen<68){if(c->rlen&&c->rbuf[0]!=19){stats.hs_fail++;conn_kill(c,K_FAIL,"not a plain BitTorrent handshake (encrypted peer?)");}return;}conn_handshake(t,c,now);o=68;}
+    if(c->state==PS_HANDSHAKE){
+        /* An incoming peer that opens with a key exchange instead of the plain handshake. */
+        if(!c->mse&&!c->encrypted_session&&c->incoming&&c->rlen&&c->rbuf[0]!=19){
+            c->encrypted_session=1;if(mse_accept(c)){conn_kill(c,K_FAIL,"out of memory");return;}}
+        if(c->mse){int r=mse_step(c);if(c->dead||r<=0)return;}
+        if(c->rlen<68){if(c->rlen&&c->rbuf[0]!=19){stats.hs_fail++;if(!c->incoming&&!c->use_mse)c->mse_hint=1;conn_kill(c,K_FAIL,"not a plain BitTorrent handshake (encrypted peer?)");}return;}
+        conn_handshake(t,c,now);o=68;}
     while(!c->dead&&!g_halt&&c->state==PS_ACTIVE&&c->rlen-o>=4){
         uint32_t L=be32(c->rbuf+o);if(L>g_maxmsg){conn_kill(c,K_FAIL,"oversized message (%u bytes)",L);break;}
         if(c->rlen-o<4+(size_t)L)break;
@@ -1213,8 +1270,12 @@ static void conn_read(torrent_t*t,conn_t*c,int64_t now){
     for(int rounds=0;rounds<8&&!c->dead&&!g_halt;rounds++){
         if(c->rlen==c->rcap){conn_process(t,c,now);if(c->rlen==c->rcap)break;continue;}
         ssize_t k=recv(c->fd,c->rbuf+c->rlen,c->rcap-c->rlen,MSG_DONTWAIT);
-        if(k==0){conn_process(t,c,now);if(c->dead||g_halt)break;if(c->state==PS_HANDSHAKE)stats.hs_fail++;conn_kill(c,K_FAIL,c->state==PS_HANDSHAKE?"closed by peer during handshake":"closed by peer");break;}
+        if(k==0){conn_process(t,c,now);if(c->dead||g_halt)break;
+            /* Peers that require encryption just hang up on a plain handshake. */
+            if(c->state==PS_HANDSHAKE){stats.hs_fail++;if(!c->incoming&&!c->use_mse)c->mse_hint=1;}
+            conn_kill(c,K_FAIL,c->state==PS_HANDSHAKE?"closed by peer during handshake":"closed by peer");break;}
         if(k<0){if(errno==EAGAIN||errno==EINTR)break;int e=errno;conn_process(t,c,now);if(c->dead||g_halt)break;if(c->state==PS_HANDSHAKE)stats.hs_fail++;conn_kill(c,K_FAIL,"recv: " EFMT,EARG(e));break;}
+        if(c->rx_on)mse_decrypt(c,c->rbuf+c->rlen,(size_t)k);
         c->rlen+=(size_t)k;c->last_recv=now;
     }
     if(!g_halt)conn_process(t,c,now);
@@ -1224,7 +1285,7 @@ static void conn_close(torrent_t*t,conn_t*c,int64_t now){
     if(c->connector){connect_job_cancel(c->connector);c->connector=NULL;PLOG("Peer %s: connector cancelled; no session state is retained by worker",c->addr);}
     while(c->nrq)req_drop(c,c->nrq-1,0);
     if(c->bf){for(uint32_t i=0;i<t->npieces;i++)if(bit(c->bf,i)&&avail[i])avail[i]--;free(c->bf);}
-    free(c->rbuf);free(c->wbuf);if(c->fd>=0)close(c->fd);
+    mse_free(c);free(c->rbuf);free(c->wbuf);if(c->fd>=0)close(c->fd);
     pthread_mutex_lock(&st_lock);
     if(c->cand>=0&&(size_t)c->cand<ncands){cand_t*cd=&cands[c->cand];
         if(c->kind==K_BAN){cd->state=C_BANNED;stats.banned++;}
@@ -1233,7 +1294,11 @@ static void conn_close(torrent_t*t,conn_t*c,int64_t now){
             else if(c->kind==K_IDLE)cd->retry_at=now+300000;
             else if(c->kind==K_CHOKED)cd->retry_at=now+120000;
             else if(c->kind==K_QUIT){}
-            else{if(cd->fails<255)cd->fails++;unsigned shift=cd->fails?cd->fails-1:0;if(shift>3)shift=3;cd->retry_at=now+(15000LL<<shift);}}}
+            else{if(cd->fails<255)cd->fails++;unsigned shift=cd->fails?cd->fails-1:0;if(shift>3)shift=3;cd->retry_at=now+(15000LL<<shift);}
+            if(!c->incoming&&c->state==PS_HANDSHAKE&&!c->got){
+                if(c->use_mse&&cd->mse!=3)cd->mse=2; /* the encrypted attempt failed too; stop trying */
+                else if(!c->use_mse&&c->mse_hint&&cd->mse==0){cd->mse=1;if(cd->fails)cd->fails--;cd->retry_at=now+500;} /* retry at once with encryption */
+            }}}
     pthread_mutex_unlock(&st_lock);
     if(c->kind!=K_QUIT)PLOG("Peer %s closed: %s (received %llu bytes, %ds)",c->addr,c->why,(unsigned long long)c->got,(int)((now-c->t_open)/1000));
     memset(c,0,sizeof *c);c->fd=-1;
@@ -1250,7 +1315,7 @@ static void note_connect_error(conn_t*c,int e){
 /* 1 started, 0 capacity busy (stop scheduling this turn), -1 target deferred. */
 static int conn_start(int ci,int64_t now){
     int k=conn_slot();if(k<0)return 0;
-    pthread_mutex_lock(&st_lock);uint32_t ip=cands[ci].ip;uint16_t port=cands[ci].port;cands[ci].state=C_ACTIVE;pthread_mutex_unlock(&st_lock);
+    pthread_mutex_lock(&st_lock);uint32_t ip=cands[ci].ip;uint16_t port=cands[ci].port;int want_mse=cands[ci].mse==1||cands[ci].mse==3;cands[ci].state=C_ACTIVE;pthread_mutex_unlock(&st_lock);
     int fd=nb_socket(AF_INET,SOCK_STREAM);
     if(fd<0){int e=errno,limited=e==EMFILE||e==ENOBUFS||e==ENFILE;if(limited){int nc=0;for(int j=0;j<MAX_CONN;j++)if(conns[j].state)nc++;conn_cap=nc>8?nc:8;LOG("Socket limit reached (" EFMT "); limiting to %d connections",EARG(e),conn_cap);}
         pthread_mutex_lock(&st_lock);cands[ci].state=C_IDLE;cands[ci].retry_at=now+15000;pthread_mutex_unlock(&st_lock);return limited?0:-1;}
@@ -1265,11 +1330,11 @@ static int conn_start(int ci,int64_t now){
             pthread_mutex_lock(&st_lock);cands[ci].state=C_IDLE;cands[ci].retry_at=now+(busy?500:e==EALREADY?2000:15000);pthread_mutex_unlock(&st_lock);return busy?0:-1;
         }
     }
-    stats.attempts++;conn_t*c=&conns[k];conn_init(c,j?-1:fd,ip,port,ci,PS_CONNECTING,now);c->connector=j;
+    stats.attempts++;conn_t*c=&conns[k];conn_init(c,j?-1:fd,ip,port,ci,PS_CONNECTING,now);c->connector=j;c->use_mse=want_mse;
     if(j){PLOG("Peer %s: compatibility connect worker started",c->addr);return 1;}
     struct sockaddr_in sa;memset(&sa,0,sizeof sa);portalAddress4(&sa,ip,port);
     PLOG("Peer %s: connect started",c->addr);
-    if(connect(fd,(struct sockaddr*)&sa,sizeof sa)==0){stats.ok++;c->state=PS_HANDSHAKE;send_handshake(c);}
+    if(connect(fd,(struct sockaddr*)&sa,sizeof sa)==0){stats.ok++;c->state=PS_HANDSHAKE;conn_begin_handshake(c);}
     else if(errno!=EINPROGRESS&&errno!=EINTR&&errno!=EALREADY&&errno!=EWOULDBLOCK&&errno!=EAGAIN)note_connect_error(c,errno);
     return 1;
 }
@@ -1280,7 +1345,7 @@ static void conn_connect_finish(conn_t*c,int64_t now){
     c->connector=NULL;c->fd=fd;
     PLOG("Peer %s: compatibility connect completed in %lldms: " EFMT,c->addr,(long long)elapsed,EARG(e));
     if(e){note_connect_error(c,e);return;}
-    stats.ok++;c->state=PS_HANDSHAKE;c->last_recv=now;send_handshake(c);conn_flush(c,now);
+    stats.ok++;c->state=PS_HANDSHAKE;c->last_recv=now;conn_begin_handshake(c);conn_flush(c,now);
 }
 static void tracker_summary(char*out,size_t cap){
     out[0]=0;size_t n=0;pthread_mutex_lock(&st_lock);
@@ -1289,6 +1354,7 @@ static void tracker_summary(char*out,size_t cap){
     pthread_mutex_unlock(&st_lock);
 }
 #include "torrent_checkpoint.h"
+#include "torrent_portmap.h"
 static void make_listener(int*lfd){
     if(socket_compat){*lfd=-1;LOG("Incoming listener disabled in compatibility mode; outgoing peer connections remain enabled");return;}
     *lfd=-1;for(int p=6881;p<=6890;p++){
@@ -1338,18 +1404,20 @@ static int swarm(torrent_t*t){
     act_cap=(int)(32u*1024*1024/t->plen);if(act_cap<2)act_cap=2;if(act_cap>64)act_cap=64;
     pthread_mutex_lock(&st_lock);cands=calloc(MAX_CAND,sizeof *cands);ncands=0;memset(src_count,0,sizeof src_count);need_peers=1;listen_port=0;
     st_left=t->total-g_have_bytes;st_down=0;st_up=0;tracker_key=(session_random()<<16)^session_random();snprintf(dht_status,sizeof dht_status,priv?"DHT off (private torrent)":"DHT starting");pthread_mutex_unlock(&st_lock);
-    act=calloc((size_t)act_cap,sizeof *act);act_flag=calloc(t->npieces,1);avail=calloc(t->npieces,sizeof *avail);nact=0;
-    int rc=-1,lfd=-1,resume_ready=0;int64_t shutdown_start=0;pthread_t th[3];int th_ok[3]={0,0,0};
+    act=calloc((size_t)act_cap+1,sizeof *act);act_flag=calloc(t->npieces,1);avail=calloc(t->npieces,sizeof *avail);nact=0;
+    int rc=-1,lfd=-1,resume_ready=0;int64_t shutdown_start=0;pthread_t th[4];int th_ok[4]={0,0,0,0};
     if(!cands||!act||!act_flag||!avail||setup_trackers(t,priv)){fail("Out of memory starting torrent");goto cleanup;}
     if(checkpoint_restore(t)){if(stopped())g_stopped=1;goto cleanup;}resume_ready=1;checkpoint_save(t,1);
     if(init_socket_transport()){fail("Socket transport probe failed; see torrent.log");goto cleanup;}
     make_listener(&lfd);
+    hasher_start(t);
     LOG("Swarm start: %u trackers (%s), DHT %s, max %d connections, %d active pieces",(unsigned)ntrk,priv?"private":"public",priv?"off":"on",MAX_CONN,act_cap);
     for(size_t i=0;i<ntrk;i++)LOG("  tracker %u: %s",(unsigned)i+1,trk[i].url);
     {pthread_attr_t attr;pthread_attr_init(&attr);pthread_attr_setstacksize(&attr,256*1024);
      int hh=0,hu=0;for(size_t i=0;i<ntrk;i++){if(trk[i].udp)hu=1;else hh=1;}
-     void*(*fn[3])(void*)={tracker_http_thread,tracker_udp_thread,dht_thread};int want[3]={hh,hu,!priv};const char*nm[3]={"HTTP tracker","UDP tracker","DHT"};
-     for(int i=0;i<3;i++)if(want[i]){int e=pthread_create(&th[i],&attr,fn[i],session_current());if(e)LOG("Cannot start %s thread: " EFMT,nm[i],EARG(e));else th_ok[i]=1;}
+     void*(*fn[4])(void*)={tracker_http_thread,tracker_udp_thread,dht_thread,portmap_thread};int want[4]={hh,hu,!priv,lfd>=0&&portmap_enabled()};const char*nm[4]={"HTTP tracker","UDP tracker","DHT","port mapping"};
+     portmap_stop=0;
+     for(int i=0;i<4;i++)if(want[i]){int e=pthread_create(&th[i],&attr,fn[i],session_current());if(e)LOG("Cannot start %s thread: " EFMT,nm[i],EARG(e));else th_ok[i]=1;}
      pthread_attr_destroy(&attr);}
     int64_t start=now_ms(),last_stop=0,last_report=0,last_status=start,last_choke=0,last_opt=0,last_rate=start,last_eval=0,last_budget=start;
     unsigned eligible=0;size_t known=0;uint64_t rate_mark=0;double g_rate=0;int cursor=0;
@@ -1396,16 +1464,17 @@ static int swarm(torrent_t*t){
         /* poll */
         int np=0;if(lfd>=0){pfd[np].fd=lfd;pfd[np].events=POLLIN;pfd[np].revents=0;pmap[np++]=-1;}
         for(int k=0;k<MAX_CONN;k++){conn_t*c=&conns[k];if(!c->state||c->dead||c->connector)continue;pfd[np].fd=c->fd;pfd[np].events=c->state==PS_CONNECTING?POLLOUT:(short)(POLLIN|(c->wlen?POLLOUT:0));pfd[np].revents=0;pmap[np++]=k;}
-        int pr=poll(pfd,(nfds_t)np,100);
+        int pr=poll(pfd,(nfds_t)np,hasher_pending()?10:100);
         if(pr<0&&errno!=EINTR){int e=errno;LOG("poll failed: " EFMT,EARG(e));sleep_ms(100);}
         now=now_ms();
+        hasher_collect(t,now);
         for(int i=0;pr>0&&i<np&&!g_halt;i++){if(!pfd[i].revents)continue;
             if(pmap[i]<0){for(int a=0;a<16;a++){struct sockaddr_in from;socklen_t fl=sizeof from;int fd=nb_accept(lfd,(struct sockaddr*)&from,&fl);if(fd<0){if(errno!=EAGAIN&&errno!=EWOULDBLOCK&&errno!=EINTR){int e=errno;LOG("Peer accept failed: " EFMT,EARG(e));}break;}
                     int k=conn_slot();if(k<0){close(fd);continue;}no_sigpipe(fd);stats.incoming++;conn_init(&conns[k],fd,from.sin_addr.s_addr,ntohs(from.sin_port),-1,PS_HANDSHAKE,now);conns[k].incoming=1;}
                 continue;}
             conn_t*c=&conns[pmap[i]];if(!c->state||c->dead)continue;
             if(c->state==PS_CONNECTING){int e=0;socklen_t el=sizeof e;if(getsockopt(c->fd,SOL_SOCKET,SO_ERROR,&e,&el)<0)e=errno;
-                if(e){note_connect_error(c,e);continue;}if(!(pfd[i].revents&POLLOUT))continue;stats.ok++;c->state=PS_HANDSHAKE;c->last_recv=now;send_handshake(c);conn_flush(c,now);continue;}
+                if(e){note_connect_error(c,e);continue;}if(!(pfd[i].revents&POLLOUT))continue;stats.ok++;c->state=PS_HANDSHAKE;c->last_recv=now;conn_begin_handshake(c);conn_flush(c,now);continue;}
             if(pfd[i].revents&(POLLIN|POLLHUP|POLLERR))conn_read(t,c,now);
             if(g_halt)break;
             if(!c->dead){fill_requests(t,c,now);
@@ -1439,6 +1508,8 @@ static int swarm(torrent_t*t){
     rc=g_nhave==t->npieces?0:-1;
 cleanup:
     shutdown_start=now_ms();
+    /* Release the router mapping while the network helpers still work. */
+    if(th_ok[3]){portmap_request_stop();pthread_join(th[3],NULL);th_ok[3]=0;}
     __atomic_store_n(&g_quit,1,__ATOMIC_RELEASE);
 #ifndef PORTAL_HOST
     for(int i=0;i<3;i++)if(rids[i]>=0)sceNetResolverAbort(rids[i],0);
@@ -1446,6 +1517,7 @@ cleanup:
     {int64_t now=now_ms();for(int k=0;k<MAX_CONN;k++)if(conns[k].state){conn_kill(&conns[k],K_QUIT,"shutdown");conn_close(t,&conns[k],now);}}
     if(lfd>=0)close(lfd);
     for(int i=0;i<3;i++)if(th_ok[i])pthread_join(th[i],NULL);
+    hasher_stop(t,now_ms()); /* finishes the queued pieces, so downloaded data is not thrown away */
     if(resume_ready)checkpoint_save(t,1);
     if(socket_compat)LOG("Compatibility shutdown: %d connector workers still completing kernel calls (no torrent state retained)",__atomic_load_n(&connect_workers,__ATOMIC_ACQUIRE));
     if(g_stopped)LOG("Swarm stop completed after %lld ms",(long long)(now_ms()-shutdown_start));
