@@ -1434,7 +1434,7 @@ static int swarm(torrent_t*t){
         for(int k=0;k<MAX_CONN;k++){conn_t*c=&conns[k];if(!c->state||c->dead)continue;
             conn_connect_finish(c,now);if(c->dead)continue;
             if(c->state==PS_CONNECTING&&now-c->t_open>6000){stats.timeout++;conn_kill(c,K_FAIL,"connect timed out after 6s");continue;}
-            if(c->state==PS_HANDSHAKE&&now-c->last_recv>10000){stats.hs_fail++;conn_kill(c,K_FAIL,"handshake timed out after 10s without data");continue;}
+            if(c->state==PS_HANDSHAKE&&now-c->last_recv>10000){stats.hs_fail++;if(!c->incoming&&!c->use_mse&&!c->rlen)c->mse_hint=1; /* a peer that wants encryption stays silent on a plain handshake */conn_kill(c,K_FAIL,"handshake timed out after 10s without data");continue;}
             if(c->state!=PS_ACTIVE)continue;
             if(now-c->last_recv>180000){conn_kill(c,K_FAIL,"peer silent for 180s");continue;}
             if(c->am_interested||c->peer_interested)c->last_interest=now;
