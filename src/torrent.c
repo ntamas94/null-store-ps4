@@ -391,7 +391,7 @@ static int64_t connect_clock(void){struct timeval tv;gettimeofday(&tv,NULL);retu
 static void connect_job_free(connect_job*j){pthread_mutex_destroy(&j->lock);free(j);}
 static void*connect_worker(void*arg){
     connect_job*j=arg;struct sockaddr_in sa;portalAddress4(&sa,j->ip,j->port);
-    int64_t began=connect_clock(),end=began+10000;
+    int64_t began=connect_clock(),end=began+6000;
     int r=connect(j->fd,(struct sockaddr*)&sa,sizeof sa),e=r<0?errno:0;
     if(r<0&&(e==EINPROGRESS||e==EINTR||e==EALREADY||e==EAGAIN||e==EWOULDBLOCK)){
         while(connect_clock()<end){
@@ -504,7 +504,7 @@ static int dns_raw(uint32_t server,const char*host,uint32_t*ip){
     int64_t end=now_ms()+2000;
     while(now_ms()<end){
         if(wait_fd(fd,POLLIN,(int)(end-now_ms()))<=0)break;
-        uint8_t r[1500];ssize_t k=recv(fd,r,sizeof r,MSG_DONTWAIT);if(k<12)continue;
+        uint8_t r[1500];ssize_t k=recv(fd,r,sizeof r,MSG_DONTWAIT);if(k<0&&errno!=EAGAIN&&errno!=EINTR)break;if(k<12)continue;
         if((r[0]<<8|r[1])!=id||!(r[2]&0x80))continue;
         if(r[3]&0x0F)break;
         unsigned qd=r[4]<<8|r[5],an=r[6]<<8|r[7];size_t o=12;
@@ -825,8 +825,8 @@ static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t
 static void put32(uint8_t *p, uint32_t v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
 /* ---------------- shared discovery state (st_lock) ---------------- */
 #define MAX_CAND 2000
-#define STARVED_REANNOUNCE_S 45
-#define MIN_USEFUL_PEERS 5
+#define STARVED_REANNOUNCE_S 120
+#define MIN_USEFUL_PEERS 20
 #define MIN_ELIGIBLE_PEERS 10
 enum{SRC_TRACKER=0,SRC_DHT=1,SRC_PEX=2,SRC_CACHE=3,SRC_COUNT=4};
 enum{C_IDLE=0,C_ACTIVE=1,C_BANNED=2};
@@ -1138,7 +1138,7 @@ static void handle_ext(torrent_t*t,conn_t*c,const uint8_t*m,uint32_t n){
     if(m[1]==0){B*mm=bget(d,"m"),*px=bget(mm,"ut_pex"),*rq=bget(d,"reqq"),*v=bget(d,"v");
         if(px&&px->t=='i'&&px->i>0&&px->i<256)c->ut_pex=(int)px->i;if(rq&&rq->t=='i'&&rq->i>0)c->reqq=rq->i>250?250:(int)rq->i;
         if(v&&v->t=='s')PLOG("Peer %s: client %.*s",c->addr,(int)(v->n>40?40:v->n),v->s);}
-    else if(m[1]==1&&!g_private){B*ad=bget(d,"added");if(ad&&ad->t=='s'){size_t lim=ad->n>300?300:ad->n;unsigned k=add_compact(ad->s,lim-lim%6,SRC_PEX);if(k)PLOG("Peer %s: PEX gave %u new peers",c->addr,k);}}
+    else if(m[1]==1&&!g_private){B*ad=bget(d,"added");if(ad&&ad->t=='s'){size_t lim=ad->n>1200?1200:ad->n;unsigned k=add_compact(ad->s,lim-lim%6,SRC_PEX);if(k)PLOG("Peer %s: PEX gave %u new peers",c->addr,k);}}
     bfree(d);(void)t;
 }
 static void handle_msg(torrent_t*t,conn_t*c,const uint8_t*m,uint32_t n,int64_t now){
@@ -1355,14 +1355,14 @@ static int swarm(torrent_t*t){
         /* timeouts */
         for(int k=0;k<MAX_CONN;k++){conn_t*c=&conns[k];if(!c->state||c->dead)continue;
             conn_connect_finish(c,now);if(c->dead)continue;
-            if(c->state==PS_CONNECTING&&now-c->t_open>10000){stats.timeout++;conn_kill(c,K_FAIL,"connect timed out after 10s");continue;}
+            if(c->state==PS_CONNECTING&&now-c->t_open>6000){stats.timeout++;conn_kill(c,K_FAIL,"connect timed out after 6s");continue;}
             if(c->state==PS_HANDSHAKE&&now-c->last_recv>10000){stats.hs_fail++;conn_kill(c,K_FAIL,"handshake timed out after 10s without data");continue;}
             if(c->state!=PS_ACTIVE)continue;
             if(now-c->last_recv>180000){conn_kill(c,K_FAIL,"peer silent for 180s");continue;}
             if(c->am_interested||c->peer_interested)c->last_interest=now;
             if(c->peer_choking&&c->am_interested&&now-c->since_choked>150000&&eligible){stats.choked_out++;conn_kill(c,K_CHOKED,"kept us choked for 150s");continue;}
             if(!c->am_interested&&!c->peer_interested&&now-c->last_interest>120000&&eligible){stats.idle_out++;conn_kill(c,K_IDLE,"has no pieces we need");continue;}
-            for(int i=c->nrq-1;i>=0;i--)if(now-c->rq[i].sent>60000){if(!c->snubbed)PLOG("Peer %s: request timed out after 60s; reducing its queue",c->addr);c->snubbed=1;req_drop(c,i,1);}
+            for(int i=c->nrq-1;i>=0;i--)if(now-c->rq[i].sent>20000){if(!c->snubbed)PLOG("Peer %s: request timed out after 20s; reducing its queue",c->addr);c->snubbed=1;req_drop(c,i,1);}
             if(now-c->last_send>90000){uint8_t z[4]={0,0,0,0};wq(c,z,4);}
         }
         /* new outgoing connections */

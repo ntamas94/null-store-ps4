@@ -27,7 +27,7 @@ void portalNetworkTrace(const char*format,...){char message[768];va_list args;va
 #if defined(PORTAL_SERVICE_DAEMON) && !defined(PORTAL_HOST)
  SERVICE_LOG("network-fetch: %s",message);
 #elif !defined(PORTAL_HOST)
- char line[896];int n=snprintf(line,sizeof line,"[NETWORK 1.1][pid %d][%lld] %s\n",getpid(),(long long)time(0),message);if(n<=0)return;size_t size=(size_t)n<sizeof line?(size_t)n:sizeof line-1;const char*root=nullStoreDataRoot();char path[128];snprintf(path,sizeof path,"%s/network.log",root);int fd=open(path,O_WRONLY|O_CREAT|O_APPEND,0666);if(fd<0){snprintf(path,sizeof path,"/user%s/network.log",root);fd=open(path,O_WRONLY|O_CREAT|O_APPEND,0666);}if(fd>=0){size_t offset=0;while(offset<size){ssize_t wrote=write(fd,line+offset,size-offset);if(wrote<=0)break;offset+=(size_t)wrote;}close(fd);}
+ char line[896];int n=snprintf(line,sizeof line,"[NETWORK 1.1][pid %d][%lld] %s\n",getpid(),(long long)time(0),message);if(n<=0)return;size_t size=(size_t)n<sizeof line?(size_t)n:sizeof line-1;const char*root=nullStoreDataRoot();char path[128];snprintf(path,sizeof path,"%s/network.log",root);int fd=open(path,O_WRONLY|O_CREAT|O_APPEND,0666);if(fd<0){snprintf(path,sizeof path,"/user%s/network.log",root);fd=open(path,O_WRONLY|O_CREAT|O_APPEND,0666);}if(fd>=0){struct stat st;if(!fstat(fd,&st)&&st.st_size>2*1024*1024){close(fd);const std::string old=std::string(path)+".1";rename(path,old.c_str());fd=open(path,O_WRONLY|O_CREAT|O_APPEND,0666);}}if(fd>=0){size_t offset=0;while(offset<size){ssize_t wrote=write(fd,line+offset,size-offset);if(wrote<=0)break;offset+=(size_t)wrote;}close(fd);}
 #endif
 }
 bool portalNetworkInit(){
@@ -56,8 +56,18 @@ bool portalNetworkInit(){
 static bool networkURL(const std::string&url){if(url.size()>2300||url.find_first_of(" \t\r\n")!=std::string::npos)return false;size_t p=url.compare(0,8,"https://")==0?8:url.compare(0,7,"http://")==0?7:0;if(!p)return false;auto end=url.find_first_of("/?#",p);auto host=url.substr(p,end-p);return !host.empty()&&host.find('@')==std::string::npos;}
 static std::string networkHost(const std::string&url){size_t p=url.compare(0,8,"https://")==0?8:url.compare(0,7,"http://")==0?7:0;if(!p)return "invalid";auto end=url.find_first_of("/?#",p);return url.substr(p,end-p);}
 static std::string redirectURL(const std::string&base,std::string path){while(!path.empty()&&(path.back()=='\r'||path.back()==' '))path.pop_back();if(path.compare(0,2,"//")==0)return base.substr(0,base.find(':'))+":"+path;if(path.find("://")!=std::string::npos)return path;auto scheme=base.find("://");auto end=base.find('/',scheme+3);auto origin=base.substr(0,end);if(!path.empty()&&path[0]=='/')return origin+path;return base.substr(0,base.find_last_of('/')+1)+path;}
+int portalNetworkLastStatus(){
+#if !defined(PORTAL_HOST)
+ return portalSocketLastStatus();
+#else
+ return 0;
+#endif
+}
 bool portalNetworkFetch(const std::string&initial,std::string&out,size_t cap,const std::string&referer){
  out.clear();
+#if !defined(PORTAL_HOST)
+ portalSocketSetStatus(0);
+#endif
  if(!portalNetworkInit()){portalNetworkTrace("GET failed host=%s reason=network_init",networkHost(initial).c_str());return false;}
 #if !defined(PORTAL_HOST)
  // Every download goes over the application's own sockets: an interrupted
