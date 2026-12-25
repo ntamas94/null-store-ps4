@@ -37,7 +37,10 @@ static int checkpoint_restore(torrent_t*t){
 }
 static int checkpoint_save(torrent_t*t,int force){
     resume_state*r=t->resume;if(!r||!r->path[0]||io_failed)return -1;
-    int64_t now=now_ms();if(!force&&now<r->save_at)return 0;r->save_at=now+5000;
+    int64_t now=now_ms();if(!force&&now<r->save_at)return 0;
+    /* The first timed save comes after 5 s, so an early crash loses little.
+       After that every 15 s: a save hashes and syncs on the socket thread. */
+    r->save_at=now+(r->timed?15000:5000);if(!force)r->timed=1;
     resume_block*blocks=calloc(RESUME_BLOCKS,sizeof *blocks);if(!blocks)return -1;
     uint32_t nb=0,np=0;resume_peer peers[RESUME_PEERS];uint64_t partial_bytes=0;
     for(int a=0;a<nact;a++){active_t*p=&act[a];for(uint32_t b=0;b<p->nblocks;b++)if(p->got[b]){

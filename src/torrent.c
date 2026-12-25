@@ -1053,7 +1053,7 @@ typedef struct{
     uint8_t*rbuf;size_t rlen,rcap;uint8_t*wbuf;size_t wlen,wcap;
     uint8_t*bf;uint32_t wanted,npeer;
     int peer_choking,am_interested,peer_interested,am_choking,optimistic,request_window;
-    int64_t t_open,last_recv,last_send,since_choked,last_interest,last_block,pick_retry;
+    int64_t t_open,last_recv,last_send,since_choked,last_interest,last_block,pick_retry;int overtaken;
     uint64_t got,sent,rate_mark;double rate;
     preq_t rq[MAX_REQ];int nrq;preq_t up[MAX_UPQ];int nup;
 } conn_t;
@@ -1088,7 +1088,7 @@ static int act_new(torrent_t*t,uint32_t idx){
 static void act_free(int a){active_t*p=&act[a];act_flag[p->idx]=0;free(p->buf);free(p->got);free(p->rq);free(p->saved);free(p->from);memmove(&act[a],&act[a+1],(size_t)(nact-a-1)*sizeof *act);nact--;}
 static int checkpoint_save(torrent_t*t,int force);
 static int conn_has_req(conn_t*c,uint32_t idx,uint32_t off){for(int i=0;i<c->nrq;i++)if(c->rq[i].piece==idx&&c->rq[i].off==off)return 1;return 0;}
-static int pick(torrent_t*t,conn_t*c,uint32_t*idx,uint32_t*off,uint32_t*len){
+static int pick(torrent_t*t,conn_t*c,int64_t now,uint32_t*idx,uint32_t*off,uint32_t*len){
     for(int a=0;a<nact;a++){active_t*p=&act[a];if(!bit(c->bf,p->idx))continue;
         for(uint32_t b=0;b<p->nblocks;b++)if(!p->got[b]&&!p->rq[b]){*idx=p->idx;*off=b*BLOCK;*len=blen(p,b);p->rq[b]++;return 1;}}
     if(nact<act_cap){int64_t best=-1;
@@ -1097,13 +1097,23 @@ static int pick(torrent_t*t,conn_t*c,uint32_t*idx,uint32_t*off,uint32_t*len){
     if((uint32_t)nact==t->npieces-g_nhave)
         for(int a=0;a<nact;a++){active_t*p=&act[a];if(!bit(c->bf,p->idx))continue;
             for(uint32_t b=0;b<p->nblocks;b++)if(!p->got[b]&&p->rq[b]<3&&!conn_has_req(c,p->idx,b*BLOCK)){*idx=p->idx;*off=b*BLOCK;*len=blen(p,b);p->rq[b]++;return 1;}}
+    /* Every block of the active pieces is asked for. Do not wait for a slow peer:
+       ask again for a block that a peer at most half as fast has held for 5 s.
+       The first answer wins and the other request is cancelled. */
+    for(int k=0;k<MAX_CONN;k++){conn_t*o=&conns[k];
+        if(o==c||o->state!=PS_ACTIVE||o->dead||o->rate*2>c->rate)continue;
+        for(int i=0;i<o->nrq;i++){preq_t*r=&o->rq[i];if(now-r->sent<5000||!bit(c->bf,r->piece))continue;
+            int a=act_find(r->piece);if(a<0)continue;uint32_t b=r->off/BLOCK;
+            if(b>=act[a].nblocks||act[a].got[b]||act[a].rq[b]>=2||conn_has_req(c,r->piece,r->off))continue;
+            if(!o->overtaken)PLOG("Peer %s: slow; %s takes over its old requests",o->addr,c->addr);o->overtaken=1;
+            *idx=r->piece;*off=r->off;*len=r->len;act[a].rq[b]++;return 1;}}
     return 0;
 }
 static void fill_requests(torrent_t*t,conn_t*c,int64_t now){
     if(c->dead||c->state!=PS_ACTIVE||c->peer_choking||!c->am_interested||now<c->pick_retry)return;
     int target=16+(int)(c->rate*1.5/BLOCK);if(target>MAX_REQ)target=MAX_REQ;if(target>c->reqq)target=c->reqq;if(c->snubbed)target=1;
     if(!c->request_window)PLOG("Peer %s: request window %d blocks (%d KB), remote limit %d",c->addr,target,target*BLOCK/1024,c->reqq);c->request_window=target;
-    while(c->nrq<target&&!c->dead){uint32_t i,o,l;if(!pick(t,c,&i,&o,&l)){c->pick_retry=now+1000;break;}
+    while(c->nrq<target&&!c->dead){uint32_t i,o,l;if(!pick(t,c,now,&i,&o,&l)){c->pick_retry=now+1000;break;}
         preq_t*r=&c->rq[c->nrq++];r->piece=i;r->off=o;r->len=l;r->sent=now;msg3(c,6,3,i,o,l);}
 }
 static void report_now(const char*phase,unsigned peers){if(callbacks&&callbacks->progress)callbacks->progress(callbacks->user,phase,g_have_bytes,g_t->total,peers);if(callbacks&&callbacks->traffic)callbacks->traffic(callbacks->user,stats.payload_bytes);}
@@ -1325,7 +1335,7 @@ static int swarm(torrent_t*t){
     memset(conns,0,MAX_CONN*sizeof *conns);
     for(int k=0;k<MAX_CONN;k++)conns[k].fd=-1;conn_cap=MAX_CONN;peer_log_budget=60;
     size_t bl=(t->npieces+7)/8;g_maxmsg=(uint32_t)((1+bl>9+131072?1+bl:9+131072)+16);
-    act_cap=(int)(16u*1024*1024/t->plen);if(act_cap<1)act_cap=1;if(act_cap>64)act_cap=64;
+    act_cap=(int)(32u*1024*1024/t->plen);if(act_cap<2)act_cap=2;if(act_cap>64)act_cap=64;
     pthread_mutex_lock(&st_lock);cands=calloc(MAX_CAND,sizeof *cands);ncands=0;memset(src_count,0,sizeof src_count);need_peers=1;listen_port=0;
     st_left=t->total-g_have_bytes;st_down=0;st_up=0;tracker_key=(session_random()<<16)^session_random();snprintf(dht_status,sizeof dht_status,priv?"DHT off (private torrent)":"DHT starting");pthread_mutex_unlock(&st_lock);
     act=calloc((size_t)act_cap,sizeof *act);act_flag=calloc(t->npieces,1);avail=calloc(t->npieces,sizeof *avail);nact=0;

@@ -17,7 +17,7 @@ struct resume_state {
     resume_block *blocks;
     uint32_t nblocks, npeers;
     resume_peer peers[RESUME_PEERS];
-    int valid, first_piece_saved, warned;
+    int valid, first_piece_saved, warned, timed;
     int64_t save_at;
 };
 static uint32_t resume_u32(const uint8_t*p){return (uint32_t)p[0]<<24|(uint32_t)p[1]<<16|(uint32_t)p[2]<<8|p[3];}
@@ -52,7 +52,7 @@ static void resume_init(torrent_t*t,const char*metainfo){
      for(uint32_t i=0;i<t->npieces;i++)if(p[i]>1)goto bad;
      memcpy(r->indexed,p,t->npieces);p+=t->npieces;
      unsigned pieces=0,blocks_in_piece=0;uint32_t previous=UINT32_MAX,prevblock=0;
-     unsigned maxpieces=16u*1024*1024/t->plen;if(maxpieces<1)maxpieces=1;if(maxpieces>64)maxpieces=64;
+     unsigned maxpieces=32u*1024*1024/t->plen;if(maxpieces<2)maxpieces=2;if(maxpieces>64)maxpieces=64;
      for(uint32_t i=0;i<nb;i++,p+=28){resume_block*b=&r->blocks[i];b->piece=resume_u32(p);b->block=resume_u32(p+4);memcpy(b->hash,p+8,20);
          if(b->piece>=t->npieces||r->indexed[b->piece]||b->block>=(piece_len(t,b->piece)+BLOCK-1)/BLOCK)goto bad;
          if(i&&(b->piece<previous||(b->piece==previous&&b->block<=prevblock)))goto bad;
